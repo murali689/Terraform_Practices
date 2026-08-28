@@ -1,0 +1,1348 @@
+parameters:
+  - name: sourceTag
+    displayName: 'Release tag to build and deploy, e.g. prod-1.0.130 or qa-1.0.78. REQUIRED - manual runs are tag-based only.'
+    type: string
+    default: ''
+  - name: buildAPI
+    displayName: 'Build API'
+    type: boolean
+    default: true
+  - name: buildUI
+    displayName: 'Build UI'
+    type: boolean
+    default: true
+  - name: deployToDEV
+    displayName: 'Deploy to DEV'
+    type: boolean
+    default: true
+  - name: deployToQA
+    displayName: 'Deploy to QA'
+    type: boolean
+    default: false
+  - name: deployToPROD
+    displayName: 'Deploy to PROD'
+    type: boolean
+    default: false
+trigger:
+  branches:
+    include:
+      - master
+      - develop
+      - hotfix/*
+schedules:
+  - cron: "0 0,4,8,12,16,20 * * *"
+    displayName: Every 4 hours - build latest develop and deploy to DEV
+    branches:
+      include:
+        - develop
+    always: true
+pool:
+  name: infdevopspool
+variables:
+  - name: azureServiceConnection
+    value: 'xxxxx App Dev'
+  - name: buildConfiguration
+    value: 'Release'
+  - name: dotnetVersion
+    value: '8.0.x'
+  - name: apiProject
+    value: 'xxxx.xxxxx.API/xxxxx.xxxx.API.csproj'
+  - name: testResultsDirectory
+    value: '$(Agent.TempDirectory)/TestResults'
+  - name: apiArtifactName
+    value: 'xxxx'
+  - name: nodeVersion
+    value: '22.12.x'
+  - name: angularProject
+    value: 'xxxx.xxxxx.NewUI'
+  - name: uiArtifactName
+    value: 'xxxxUI'
+  - name: uiBuildConfiguration
+    value: production
+stages:
+  - stage: ResolveBuildVersion
+    displayName: Resolve Build Version
+    variables:
+      - group: xxxx-Versioning-VG
+    jobs:
+      - job: ResolveVersion
+        displayName: Resolve Build Version
+        steps:
+          - task: 12345678-123-4567-8901-234567890123@1
+            condition: false
+            inputs:
+              repository: none
+          - ${{ if ne(parameters.sourceTag, '') }}:
+              - task: Bash@3
+                name: resolve
+                displayName: Resolve Build Version From Tag
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+
+                    TAG='${{ parameters.sourceTag }}'
+                    VERSION="$TAG"
+                    VERSION="${VERSION#refs/tags/}"
+                    VERSION="${VERSION#qa-}"
+                    VERSION="${VERSION#prod-}"
+                    VERSION="${VERSION#release-}"
+                    VERSION="${VERSION#v}"
+
+                    if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+                      echo "##vso[task.logissue type=error]'$TAG' does not look like a release tag - no MAJOR.MINOR.PATCH version could be read from it. Expected something like qa-1.0.130 or prod-1.0.130 - see Repos > Tags for the exact names. To build a branch instead, leave this field empty and pick the branch in the Branch/tag selector on the Run pipeline dialog."
+                      exit 1
+                    fi
+
+                    echo "Tag-based run - version taken from tag $TAG"
+                    echo "Resolved build version : $VERSION"
+                    echo "Library variable 'buildVersion' will NOT be modified."
+
+                    echo "##vso[task.setvariable variable=resolvedBuildVersion;isOutput=true]$VERSION"
+                    echo "##vso[build.updatebuildnumber]$VERSION"
+          - ${{ if eq(parameters.sourceTag, '') }}:
+              - task: Bash@3
+                displayName: Reject Manual Run Without A Tag
+                condition: eq(variables['Build.Reason'], 'Manual')
+                inputs:
+                  targetType: inline
+                  script: |
+                    echo "##vso[task.logissue type=error]A manual run must specify a release tag. Queue it again and put a tag such as prod-1.0.130 or qa-1.0.78 in the 'Release tag' field - see Repos > Tags for the exact names. Automatic runs on develop, master and hotfix/* need no tag and are unaffected."
+                    exit 1
+              - task: Bash@3
+                name: resolve
+                displayName: Compute Next Build Version
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+
+                    RAW_VERSION="$(buildVersion)"
+                    echo "Current buildVersion from Library: $RAW_VERSION"
+
+                    IFS='.' read -r MAJOR MINOR PATCH <<< "$RAW_VERSION"
+
+                    if [ -z "$PATCH" ]; then
+
+                      PATCH=0
+                    else
+                      PATCH=$((PATCH + 1))
+                    fi
+
+                    NEW_VERSION="$MAJOR.$MINOR.$PATCH"
+                    echo "Resolved build version: $NEW_VERSION"
+                    echo "##vso[task.setvariable variable=resolvedBuildVersion;isOutput=true]$NEW_VERSION"
+                    echo "##vso[build.updatebuildnumber]$NEW_VERSION"
+              - task: Bash@3
+                displayName: Persist Next Build Version to Library
+                env:
+                  SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+
+                    ORG_URL="$(System.CollectionUri)"
+                    PROJECT="$(System.TeamProject)"
+                    PROJECT_ID="$(System.TeamProjectId)"
+                    GROUP_NAME="xxxx-Versioning-VG"
+                    NEW_VERSION="$(resolve.resolvedBuildVersion)"
+
+                    echo "Reading variable group $GROUP_NAME"
+
+                    GET_CODE=$(curl -s -w "%{http_code}" -o group.json \
+                      -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+                      "${ORG_URL}${PROJECT}/_apis/distributedtask/variablegroups?groupName=${GROUP_NAME}&api-version=7.1-preview.2")
+
+                    if [ "$GET_CODE" != "200" ]; then
+                      echo "##vso[task.logissue type=error]Reading the variable group failed with HTTP $GET_CODE"
+                      cat group.json
+                      exit 1
+                    fi
+
+                    python3 - "$NEW_VERSION" "$PROJECT_ID" "$PROJECT" <<'PYEOF'
+                    import json, sys
+
+                    new_version, project_id, project_name = sys.argv[1], sys.argv[2], sys.argv[3]
+
+                    with open('group.json') as f:
+                        data = json.load(f)
+
+                    if not data.get('value'):
+                        print("##vso[task.logissue type=error]Variable group 'xxxx-Versioning-VG' not found - check the name and that the pipeline has access to it.")
+                        sys.exit(1)
+
+                    group = data['value'][0]
+                    group['variables']['buildVersion']['value'] = new_version
+
+                    # From api-version 6.0 onwards the PUT body MUST include
+                    # variableGroupProjectReferences, otherwise the API rejects the update.
+                    payload = {
+                        'id': group['id'],
+                        'name': group['name'],
+                        'type': group['type'],
+                        'description': group.get('description', ''),
+                        'variables': group['variables'],
+                        'variableGroupProjectReferences': [
+                            {
+                                'name': group['name'],
+                                'description': group.get('description', ''),
+                                'projectReference': {'id': project_id, 'name': project_name},
+                            }
+                        ],
+                    }
+
+                    with open('payload.json', 'w') as f:
+                        json.dump(payload, f)
+                    with open('group_id.txt', 'w') as f:
+                        f.write(str(group['id']))
+                    PYEOF
+
+                    GROUP_ID=$(cat group_id.txt)
+
+                    echo "Updating variable group $GROUP_ID to $NEW_VERSION"
+
+                    PUT_CODE=$(curl -s -w "%{http_code}" -o put_response.json -X PUT \
+                      -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+                      -H "Content-Type: application/json" \
+                      -d @payload.json \
+                      "${ORG_URL}_apis/distributedtask/variablegroups/${GROUP_ID}?api-version=7.1-preview.2")
+
+                    if [ "$PUT_CODE" != "200" ]; then
+                      echo "##vso[task.logissue type=error]Updating the variable group failed with HTTP $PUT_CODE - the version was NOT incremented."
+                      cat put_response.json
+                      exit 1
+                    fi
+
+
+                    STORED=$(python3 -c "import json;print(json.load(open('put_response.json'))['variables']['buildVersion']['value'])")
+
+                    if [ "$STORED" != "$NEW_VERSION" ]; then
+                      echo "##vso[task.logissue type=error]Library still reports $STORED after the update, expected $NEW_VERSION."
+                      exit 1
+                    fi
+
+                    echo "Library variable 'buildVersion' is now $STORED"
+  - stage: DetectChanges
+    displayName: Detect Changed Paths
+    jobs:
+      - job: DetectPaths
+        displayName: Detect Changed Paths
+        steps:
+          - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+            inputs:
+              repository: self
+              fetchDepth: 0
+              persistCredentials: true
+          - task: Bash@3
+            name: setvars
+            displayName: Detect API / UI Changes
+            inputs:
+              targetType: inline
+              script: |
+                set +e
+
+                API_CHANGED=false
+                UI_CHANGED=false
+                DIFF_FAILED=false
+                FORCE_ALL=false
+                FORCE_REASON=""
+
+                BRANCH="$(Build.SourceBranch)"
+                REASON="$(Build.Reason)"
+
+                if [ "$REASON" = "Manual" ]; then
+                  API_CHANGED=$(echo '${{ parameters.buildAPI }}' | tr '[:upper:]' '[:lower:]')
+                  UI_CHANGED=$(echo '${{ parameters.buildUI }}' | tr '[:upper:]' '[:lower:]')
+
+                  if [ "$API_CHANGED" != "true" ] && [ "$UI_CHANGED" != "true" ]; then
+                    echo "##vso[task.logissue type=error]Nothing to build - tick 'Build API', 'Build UI', or both on the Run pipeline dialog."
+                    exit 1
+                  fi
+
+                  echo "Manual run - components taken from the run dialog."
+                  echo "API changed: $API_CHANGED"
+                  echo "UI changed: $UI_CHANGED"
+
+                  echo "##vso[task.setvariable variable=apiChanged;isOutput=true]$API_CHANGED"
+                  echo "##vso[task.setvariable variable=uiChanged;isOutput=true]$UI_CHANGED"
+                  exit 0
+                fi
+                if [ "$REASON" = "Schedule" ]; then
+                  FORCE_ALL=true
+                  FORCE_REASON="scheduled run"
+                elif [[ "$BRANCH" == refs/heads/hotfix/* ]]; then
+                  FORCE_ALL=true
+                  FORCE_REASON="hotfix branch"
+                fi
+
+                if [ "$FORCE_ALL" = "true" ]; then
+                  echo "Change detection bypassed ($FORCE_REASON) - building API and UI from latest code."
+                  API_CHANGED=true
+                  UI_CHANGED=true
+                else
+                  if [ "$REASON" = "PullRequest" ]; then
+                    git fetch origin "$(System.PullRequest.TargetBranch)" 2>/dev/null
+                    BASE_SHA=$(git merge-base HEAD FETCH_HEAD 2>/dev/null)
+                    [ -z "$BASE_SHA" ] && DIFF_FAILED=true
+                  else
+                    BASE_SHA=$(git rev-parse HEAD~1 2>/dev/null)
+                    [ -z "$BASE_SHA" ] && DIFF_FAILED=true
+                  fi
+
+                  if [ "$DIFF_FAILED" = "true" ]; then
+                    echo "Could not determine a base commit to diff against - building both API and UI as a safe fallback."
+                    API_CHANGED=true
+                    UI_CHANGED=true
+                  else
+                    CHANGED_FILES=$(git diff --name-only "$BASE_SHA" HEAD)
+                    echo "Comparing against $BASE_SHA"
+                    echo "Changed files:"
+                    echo "$CHANGED_FILES"
+
+                    if echo "$CHANGED_FILES" | grep -E '^xxxxxx\.xxxxxx\.' | grep -vE '^xxxxxx\.xxxxxx\.(NewUI|UI)/' | grep -q .; then
+                      API_CHANGED=true
+                    fi
+
+                    if echo "$CHANGED_FILES" | grep -qE '^xxxxxx\.xxxxxx\.NewUI/'; then
+                      UI_CHANGED=true
+                    fi
+
+                    if echo "$CHANGED_FILES" | grep -qE '^(xxxxxx\.xxxxxx\.sln|xxxxxx\.xxxxxx\.Transactional\.sql|coverlet\.runsettings|xxxxxx-pipeline\.yml)$'; then
+                      API_CHANGED=true
+                      UI_CHANGED=true
+                    fi
+                  fi
+                fi
+
+                echo "API changed: $API_CHANGED"
+                echo "UI changed: $UI_CHANGED"
+
+                echo "##vso[task.setvariable variable=apiChanged;isOutput=true]$API_CHANGED"
+                echo "##vso[task.setvariable variable=uiChanged;isOutput=true]$UI_CHANGED"
+  - stage: DebugCheck
+    displayName: DEBUG - Print Detected Flags
+    dependsOn:
+      - DetectChanges
+    variables:
+      - name: apiChangedDebug
+        value: $[ stageDependencies.DetectChanges.DetectPaths.outputs['setvars.apiChanged'] ]
+      - name: uiChangedDebug
+        value: $[ stageDependencies.DetectChanges.DetectPaths.outputs['setvars.uiChanged'] ]
+    jobs:
+      - job: PrintFlags
+        displayName: Print Resolved Flags
+        steps:
+          - task: CmdLine@2
+            displayName: Print Resolved Flags
+            inputs:
+              script: |
+                echo "apiChanged resolved to: [$(apiChangedDebug)]"
+                echo "uiChanged resolved to: [$(uiChangedDebug)]"
+                echo "Build reason        : [$(Build.Reason)]"
+                echo "Source branch       : [$(Build.SourceBranch)]"
+                echo "Param sourceTag     : [${{ parameters.sourceTag }}]"
+                echo "Param build API/UI  : [${{ parameters.buildAPI }} / ${{ parameters.buildUI }}]"
+                echo "Param deploy D/Q/P  : [${{ parameters.deployToDEV }} / ${{ parameters.deployToQA }} / ${{ parameters.deployToPROD }}]"
+  - stage: Build_API
+    displayName: Build, Test & Package API
+    dependsOn:
+      - DetectChanges
+      - ResolveBuildVersion
+    variables:
+      - name: resolvedBuildVersion
+        value: $[ stageDependencies.ResolveBuildVersion.ResolveVersion.outputs['resolve.resolvedBuildVersion'] ]
+    condition: >
+      and(
+
+
+
+
+
+
+
+        succeeded(),
+        eq(dependencies.DetectChanges.outputs['DetectPaths.setvars.apiChanged'], 'true')
+      )
+
+    jobs:
+      - job: Build
+        displayName: Build API
+        steps:
+          - ${{ if eq(parameters.sourceTag, '') }}:
+              - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+                inputs:
+                  repository: self
+          - ${{ if ne(parameters.sourceTag, '') }}:
+              - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+                inputs:
+                  repository: self
+                  fetchDepth: 0
+                  fetchTags: true
+                  persistCredentials: true
+              - task: Bash@3
+                displayName: Check Out Source Tag
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+
+                    TAG='${{ parameters.sourceTag }}'
+
+                    git fetch origin --tags --force --quiet || true
+
+                    if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+                      if git rev-parse -q --verify "refs/remotes/origin/$TAG" >/dev/null; then
+                        echo "##vso[task.logissue type=error]'$TAG' is a branch, not a tag. This field only accepts release tags. To build a branch, leave it empty and choose the branch in the Branch/tag selector on the Run pipeline dialog."
+                      else
+                        echo "##vso[task.logissue type=error]Tag '$TAG' does not exist in this repository. Check the exact tag name under Repos > Tags."
+                      fi
+                      exit 1
+                    fi
+
+                    git checkout --force --detach "refs/tags/$TAG"
+                    echo "Building from tag $TAG at commit $(git rev-parse --short HEAD)"
+          - task: UseDotNet@2
+            displayName: Install .NET SDK
+            inputs:
+              packageType: sdk
+              version: $(dotnetVersion)
+          - task: NuGetAuthenticate@1
+            displayName: Authenticate NuGet
+          - task: CmdLine@2
+            name: setver
+            displayName: Resolve API Version
+            inputs:
+              script: |
+                echo "Branch: $(Build.SourceBranch)"
+
+                VERSION="$(resolvedBuildVersion)"
+
+                if [ -z "$VERSION" ]; then
+                  echo "##vso[task.logissue type=error]resolvedBuildVersion did not resolve - refusing to build with an unknown version."
+                  exit 1
+                fi
+
+                ASSEMBLY_VERSION="$VERSION.0"
+
+                echo "Resolved Version : $VERSION"
+                echo "Assembly Version : $ASSEMBLY_VERSION"
+
+
+                echo "##vso[task.setvariable variable=apiVersion]$VERSION"
+                echo "##vso[task.setvariable variable=AssemblyVersion]$ASSEMBLY_VERSION"
+
+                echo "##vso[task.setvariable variable=apiVersion;isOutput=true]$VERSION"
+          - task: CmdLine@2
+            displayName: Restore
+            inputs:
+              script: |
+                dotnet restore "$(apiProject)"
+          - task: CmdLine@2
+            displayName: Build
+            inputs:
+              script: dotnet build "$(apiProject)" --configuration $(buildConfiguration) --no-restore /p:AssemblyVersion=$(AssemblyVersion) /p:FileVersion=$(AssemblyVersion) /p:Version=$(apiVersion) /p:InformationalVersion=$(apiVersion)
+          - task: DotNetCoreCLI@2
+            displayName: Execute Unit Tests
+            inputs:
+              command: test
+              projects: '**/*Tests.csproj'
+              publishTestResults: false
+              arguments: >
+                --configuration $(buildConfiguration) --collect:"XPlat Code Coverage" --settings $(Build.SourcesDirectory)/coverlet.runsettings --logger trx --results-directory $(testResultsDirectory)
+
+          - task: PublishTestResults@2
+            displayName: Publish Test Results
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(testResultsDirectory)/**/*.trx'
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish Code Coverage
+            inputs:
+              codeCoverageTool: Cobertura
+              summaryFileLocation: '$(testResultsDirectory)/**/coverage.cobertura.xml'
+          - task: CmdLine@2
+            displayName: Publish
+            inputs:
+              script: dotnet publish "$(apiProject)" --configuration $(buildConfiguration) --output "$(Build.ArtifactStagingDirectory)/publish" /p:Version=$(apiVersion) /p:AssemblyVersion=$(AssemblyVersion) /p:FileVersion=$(AssemblyVersion) /p:InformationalVersion=$(apiVersion)
+          - task: ArchiveFiles@2
+            displayName: Create Release Package
+            inputs:
+              rootFolderOrFile: '$(Build.ArtifactStagingDirectory)/publish'
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: '$(Build.ArtifactStagingDirectory)/xxxxxxPortal-$(apiVersion).zip'
+              replaceExistingArchive: true
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Pipeline Artifact
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/xxxxxxPortal-$(apiVersion).zip'
+              artifact: '$(apiArtifactName)'
+  - stage: Build_UI
+    displayName: Build Angular UI
+    dependsOn:
+      - DetectChanges
+      - ResolveBuildVersion
+    variables:
+      - name: resolvedBuildVersion
+        value: $[ stageDependencies.ResolveBuildVersion.ResolveVersion.outputs['resolve.resolvedBuildVersion'] ]
+    condition: >
+      and(
+
+
+
+
+
+
+
+        succeeded(),
+        eq(dependencies.DetectChanges.outputs['DetectPaths.setvars.uiChanged'], 'true')
+      )
+
+    jobs:
+      - job: Build
+        displayName: Build
+        steps:
+          - ${{ if eq(parameters.sourceTag, '') }}:
+              - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+                inputs:
+                  repository: self
+          - ${{ if ne(parameters.sourceTag, '') }}:
+              - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+                inputs:
+                  repository: self
+                  fetchDepth: 0
+                  fetchTags: true
+                  persistCredentials: true
+              - task: Bash@3
+                displayName: Check Out Source Tag
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+
+                    TAG='${{ parameters.sourceTag }}'
+
+                    git fetch origin --tags --force --quiet || true
+
+                    if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+                      if git rev-parse -q --verify "refs/remotes/origin/$TAG" >/dev/null; then
+                        echo "##vso[task.logissue type=error]'$TAG' is a branch, not a tag. This field only accepts release tags. To build a branch, leave it empty and choose the branch in the Branch/tag selector on the Run pipeline dialog."
+                      else
+                        echo "##vso[task.logissue type=error]Tag '$TAG' does not exist in this repository. Check the exact tag name under Repos > Tags."
+                      fi
+                      exit 1
+                    fi
+
+                    git checkout --force --detach "refs/tags/$TAG"
+                    echo "Building from tag $TAG at commit $(git rev-parse --short HEAD)"
+          - task: NodeTool@0
+            displayName: Install Node
+            inputs:
+              versionSpec: $(nodeVersion)
+          - task: Bash@3
+            name: setver
+            displayName: Resolve Version
+            inputs:
+              targetType: inline
+              script: |
+                echo "Branch: $(Build.SourceBranch)"
+
+
+                VERSION="$(resolvedBuildVersion)"
+
+                if [ -z "$VERSION" ]; then
+                  echo "##vso[task.logissue type=error]resolvedBuildVersion did not resolve - refusing to build with an unknown version."
+                  exit 1
+                fi
+
+                echo "Resolved Version: $VERSION"
+
+
+                echo "##vso[task.setvariable variable=uiVersion]$VERSION"
+
+                echo "##vso[task.setvariable variable=uiVersion;isOutput=true]$VERSION"
+          - task: CmdLine@2
+            displayName: Build Angular App
+            inputs:
+              script: |
+                cd $(angularProject)
+                npm ci
+                npm run build -- --configuration production
+          - task: Bash@3
+            displayName: Write Version File
+            inputs:
+              targetType: inline
+              script: |
+                set -e
+                VERSION="$(resolvedBuildVersion)"
+                echo "Writing version.json with build version: $VERSION"
+                echo "{\"version\": \"$VERSION\"}" > "$(angularProject)/dist/xxxxxx/browser/version.json"
+          - task: ArchiveFiles@2
+            displayName: Package Build
+            inputs:
+              rootFolderOrFile: '$(angularProject)/dist/xxxxxx/browser'
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: "$(Build.ArtifactStagingDirectory)/$(uiArtifactName)-$(uiVersion).zip"
+              replaceExistingArchive: true
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Artifact
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/$(uiArtifactName)-$(uiVersion).zip"
+              artifact: $(uiArtifactName)
+  - stage: Build_UI_Rebundle
+    displayName: Rebundle Last UI Artifact With New Version
+    dependsOn:
+      - DetectChanges
+      - ResolveBuildVersion
+    variables:
+      - name: resolvedBuildVersion
+        value: $[ stageDependencies.ResolveBuildVersion.ResolveVersion.outputs['resolve.resolvedBuildVersion'] ]
+    condition: >
+      and(
+
+
+
+
+
+
+
+        succeeded(),
+        eq(dependencies.DetectChanges.outputs['DetectPaths.setvars.uiChanged'], 'false'),
+        eq(dependencies.DetectChanges.outputs['DetectPaths.setvars.apiChanged'], 'true')
+      )
+
+    jobs:
+      - job: RebundleUI
+        displayName: Rebundle UI Artifact
+        steps:
+          - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+            condition: false
+            inputs:
+              repository: none
+          - task: Bash@3
+            name: findui
+            displayName: Find Last Published UI Artifact
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            inputs:
+              targetType: inline
+              script: |
+                set -e
+
+                export ORG_URL="$(System.CollectionUri)"
+                export PROJECT="$(System.TeamProject)"
+                export DEF_ID="$(System.DefinitionId)"
+                export BRANCH="$(Build.SourceBranch)"
+                export ARTIFACT="$(uiArtifactName)"
+                export CURRENT_BUILD_ID="$(Build.BuildId)"
+
+                python3 <<'PYEOF'
+                import json, os, sys, urllib.request, urllib.parse
+
+                org      = os.environ['ORG_URL']
+                project  = os.environ['PROJECT']
+                def_id   = os.environ['DEF_ID']
+                branch   = os.environ['BRANCH']
+                artifact = os.environ['ARTIFACT']
+                token    = os.environ['SYSTEM_ACCESSTOKEN']
+                current  = os.environ['CURRENT_BUILD_ID']
+
+                def get(url):
+                    req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+                    with urllib.request.urlopen(req) as resp:
+                        return json.load(resp)
+
+                def recent_builds(branch_filter):
+                    params = {
+                        'definitions': def_id,
+                        'statusFilter': 'completed',
+                        'resultFilter': 'succeeded,partiallySucceeded',
+                        'queryOrder': 'finishTimeDescending',
+                        '$top': '50',
+                        'api-version': '7.1',
+                    }
+                    if branch_filter:
+                        params['branchName'] = branch_filter
+                    url = '{0}{1}/_apis/build/builds?{2}'.format(org, project, urllib.parse.urlencode(params))
+                    return get(url).get('value', [])
+
+                def has_artifact(build_id):
+                    url = '{0}{1}/_apis/build/builds/{2}/artifacts?api-version=7.1'.format(org, project, build_id)
+                    try:
+                        arts = get(url).get('value', [])
+                    except Exception:
+                        return False
+                    return any(a.get('name') == artifact for a in arts)
+
+
+
+                found = None
+                for branch_filter in (branch, None):
+                    for build in recent_builds(branch_filter):
+                        if str(build['id']) == str(current):
+                            continue
+                        if has_artifact(build['id']):
+                            found = build
+                            break
+                    if found:
+                        break
+
+                if not found:
+                    print("##vso[task.logissue type=error]No previous run of this pipeline published a '{0}' artifact, so there is no UI bundle to reuse. Queue one run that builds the UI (any commit under the UI folder, or wait for the scheduled develop run) to seed it.".format(artifact))
+                    sys.exit(1)
+
+                print("Reusing {0} from build {1} ({2}) on {3}".format(
+                    artifact, found['id'], found.get('buildNumber', '?'), found.get('sourceBranch', '?')))
+                print("##vso[task.setvariable variable=sourceUiBuildId;isOutput=true]{0}".format(found['id']))
+                PYEOF
+          - task: DownloadPipelineArtifact@2
+            displayName: Download Last UI Artifact
+            inputs:
+              buildType: specific
+              project: $(System.TeamProjectId)
+              definition: $(System.DefinitionId)
+              buildVersionToDownload: specific
+              pipelineId: $(findui.sourceUiBuildId)
+              artifactName: $(uiArtifactName)
+              targetPath: $(Pipeline.Workspace)/previousUI
+          - task: Bash@3
+            displayName: Swap version.json and Repackage
+            inputs:
+              targetType: inline
+              script: |
+                set -e
+
+                VERSION="$(resolvedBuildVersion)"
+
+                if [ -z "$VERSION" ]; then
+                  echo "##vso[task.logissue type=error]resolvedBuildVersion did not resolve - refusing to publish an unversioned bundle."
+                  exit 1
+                fi
+
+                SRC_DIR="$(Pipeline.Workspace)/previousUI"
+                WORK_DIR="$(Agent.TempDirectory)/uirebundle"
+
+                for ZIP_FILE in "$SRC_DIR"/*.zip; do break; done
+
+                if [ ! -f "$ZIP_FILE" ]; then
+                  echo "##vso[task.logissue type=error]No zip found in the downloaded UI artifact at $SRC_DIR."
+                  exit 1
+                fi
+
+                echo "Reusing bundle: $ZIP_FILE"
+
+                rm -rf "$WORK_DIR"
+                mkdir -p "$WORK_DIR"
+                unzip -q -o "$ZIP_FILE" -d "$WORK_DIR"
+
+
+                echo "{\"version\": \"$VERSION\"}" > "$WORK_DIR/version.json"
+                echo "version.json is now:"
+                cat "$WORK_DIR/version.json"
+
+                OUT_ZIP="$(Build.ArtifactStagingDirectory)/$(uiArtifactName)-$VERSION.zip"
+                mkdir -p "$(Build.ArtifactStagingDirectory)"
+                rm -f "$OUT_ZIP"
+
+                cd "$WORK_DIR"
+                zip -q -r "$OUT_ZIP" .
+
+                echo "Repackaged as $OUT_ZIP"
+          - task: PublishPipelineArtifact@1
+            displayName: Publish Rebundled UI Artifact
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/$(uiArtifactName)-$(resolvedBuildVersion).zip'
+              artifact: '$(uiArtifactName)'
+  - stage: Deploy_API_DEV
+    displayName: Deploy API DEV (auto)
+    dependsOn:
+      - Build_API
+    condition: >
+      and(
+
+
+
+
+
+
+
+        succeeded(),
+        or(
+          and(
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(${{ parameters.deployToDEV }}, true)
+          ),
+          and(
+            ne(variables['Build.Reason'], 'Manual'),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/')
+            )
+          )
+        )
+      )
+
+    variables:
+      - group: xxxxxx-DEV-VG
+    jobs:
+      - deployment: DeployDEV
+        environment:
+          name: DEV
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(apiArtifactName)
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(appServiceName)
+                    package: '$(Pipeline.Workspace)/$(apiArtifactName)/**/*.zip'
+                - task: AzureCLI@2
+                  displayName: 'Update version.json on UI App Service'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo '{"version": "$(Build.BuildNumber)"}' > /tmp/version.json
+                      az webapp deploy \
+                        --name $(UIAppServiceName) \
+                        --resource-group $(uiResourceGroupName) \
+                        --src-path /tmp/version.json \
+                        --type static \
+                        --target-path version.json
+                      echo "version.json updated to $(Build.BuildNumber) on $(UIAppServiceName)"
+  - stage: Deploy_UI_DEV
+    displayName: Deploy UI DEV (auto)
+    dependsOn:
+      - Build_UI
+      - Build_UI_Rebundle
+    condition: >
+      and(
+
+
+
+
+
+
+
+        not(canceled()),
+        in(dependencies.Build_UI.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        in(dependencies.Build_UI_Rebundle.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          in(dependencies.Build_UI.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.Build_UI_Rebundle.result, 'Succeeded', 'SucceededWithIssues')
+        ),
+        or(
+          and(
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(${{ parameters.deployToDEV }}, true)
+          ),
+          and(
+            ne(variables['Build.Reason'], 'Manual'),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'),
+              eq(variables['Build.Reason'], 'Schedule'),
+              startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/')
+            )
+          )
+        )
+      )
+
+    variables:
+      - group: xxxxxx-DEV-VG
+    jobs:
+      - deployment: DeployDev
+        environment:
+          name: DEV
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(uiArtifactName)
+                - task: Bash@3
+                  displayName: Replace Config Tokens with Environment Values
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -e
+                      ARTIFACT_DIR="$(Pipeline.Workspace)/$(uiArtifactName)"
+                      for ZIP_FILE in "$ARTIFACT_DIR"/*.zip; do break; done
+                      EXTRACT_DIR="$ARTIFACT_DIR/extracted"
+                      echo "Extracting: $ZIP_FILE"
+                      mkdir -p "$EXTRACT_DIR"
+                      unzip -o "$ZIP_FILE" -d "$EXTRACT_DIR"
+                      cp "$EXTRACT_DIR/config_template.json" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#production#|$(production)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#environment#|$(environmentName)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiBaseUrl#|$(apiBaseUrl)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiAuthUrl#|$(apiAuthUrl)|g" "$EXTRACT_DIR/config.json"
+                      echo "{\"version\": \"$(Build.BuildNumber)\"}" > "$EXTRACT_DIR/version.json"
+                      echo "Config injected:"
+                      cat "$EXTRACT_DIR/config.json"
+                      echo "Version injected:"
+                      cat "$EXTRACT_DIR/version.json"
+                      echo "Repackaging..."
+                      cd "$EXTRACT_DIR"
+                      zip -r "$ZIP_FILE" .
+                      echo "Done."
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(UIAppServiceName)
+                    package: "$(Pipeline.Workspace)/$(uiArtifactName)/**/*.zip"
+  - stage: Deploy_API_QA
+    displayName: Deploy API QA (approval needed)
+    dependsOn:
+      - Build_API
+      - Deploy_API_DEV
+    condition: >
+      and(
+
+
+
+
+
+
+
+        in(dependencies.Build_API.result, 'Succeeded', 'SucceededWithIssues'),
+        in(dependencies.Deploy_API_DEV.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          and(
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(${{ parameters.deployToQA }}, true)
+          ),
+          and(
+            ne(variables['Build.Reason'], 'Manual'),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'),
+              startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/')
+            )
+          )
+        )
+      )
+
+    variables:
+      - group: xxxxxx-QA-VG
+    jobs:
+      - deployment: DeployQA
+        environment:
+          name: QA
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(apiArtifactName)
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(appServiceName)
+                    package: '$(Pipeline.Workspace)/$(apiArtifactName)/**/*.zip'
+                - task: AzureCLI@2
+                  displayName: 'Update version.json on UI App Service'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo '{"version": "$(Build.BuildNumber)"}' > /tmp/version.json
+                      az webapp deploy \
+                        --name $(UIAppServiceName) \
+                        --resource-group $(uiResourceGroupName) \
+                        --src-path /tmp/version.json \
+                        --type static \
+                        --target-path version.json
+                      echo "version.json updated to $(Build.BuildNumber) on $(UIAppServiceName)"
+  - stage: Deploy_UI_QA
+    displayName: Deploy UI QA (approval needed)
+    dependsOn:
+      - Build_UI
+      - Build_UI_Rebundle
+      - Deploy_UI_DEV
+    condition: >
+      and(
+
+
+
+
+
+
+
+        not(canceled()),
+        in(dependencies.Build_UI.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        in(dependencies.Build_UI_Rebundle.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          in(dependencies.Build_UI.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.Build_UI_Rebundle.result, 'Succeeded', 'SucceededWithIssues')
+        ),
+        in(dependencies.Deploy_UI_DEV.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          and(
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(${{ parameters.deployToQA }}, true)
+          ),
+          and(
+            ne(variables['Build.Reason'], 'Manual'),
+            or(
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'),
+              startsWith(variables['Build.SourceBranch'], 'refs/heads/hotfix/')
+            )
+          )
+        )
+      )
+
+    variables:
+      - group: xxxxxx-QA-VG
+    jobs:
+      - deployment: DeployQA
+        environment:
+          name: QA
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: QualysWASConnector@10
+                  enabled: false
+                  inputs:
+                    webApplication: '1162471845-xxxxxx Dev'
+                    scanName: 'AzureDevOps Scan'
+                    scanType: 'VULNERABILITY'
+                    failBySeverity1: false
+                    sev1: '1'
+                    failBySeverity2: false
+                    sev2: '1'
+                    failBySeverity3: false
+                    sev3: '1'
+                    failBySeverity4: false
+                    sev4: '1'
+                    failBySeverity5: false
+                    sev5: '1'
+                    failIfWasCouldNotScan: false
+                    dataCheckFrequency: '5'
+                    waitTimeforScanResult: '60*24'
+                    WasService: 'Qualyis'
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(uiArtifactName)
+                - task: Bash@3
+                  displayName: Replace Config Tokens with Environment Values
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -e
+                      ARTIFACT_DIR="$(Pipeline.Workspace)/$(uiArtifactName)"
+                      for ZIP_FILE in "$ARTIFACT_DIR"/*.zip; do break; done
+                      EXTRACT_DIR="$ARTIFACT_DIR/extracted"
+                      echo "Extracting: $ZIP_FILE"
+                      mkdir -p "$EXTRACT_DIR"
+                      unzip -o "$ZIP_FILE" -d "$EXTRACT_DIR"
+                      cp "$EXTRACT_DIR/config_template.json" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#production#|$(production)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#environment#|$(environmentName)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiBaseUrl#|$(apiBaseUrl)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiAuthUrl#|$(apiAuthUrl)|g" "$EXTRACT_DIR/config.json"
+                      echo "{\"version\": \"$(Build.BuildNumber)\"}" > "$EXTRACT_DIR/version.json"
+                      echo "Config injected:"
+                      cat "$EXTRACT_DIR/config.json"
+                      echo "Version injected:"
+                      cat "$EXTRACT_DIR/version.json"
+                      echo "Repackaging..."
+                      cd "$EXTRACT_DIR"
+                      zip -r "$ZIP_FILE" .
+                      echo "Done."
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(UIAppServiceName)
+                    package: "$(Pipeline.Workspace)/$(uiArtifactName)/**/*.zip"
+  - stage: QA_ReleaseTag
+    displayName: Create QA Release Tag
+    dependsOn:
+      - ResolveBuildVersion
+      - Deploy_API_QA
+      - Deploy_UI_QA
+    condition: >
+      and(
+
+
+
+
+
+
+
+        not(canceled()),
+        eq('${{ parameters.sourceTag }}', ''),
+        in(dependencies.Deploy_API_QA.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        in(dependencies.Deploy_UI_QA.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          in(dependencies.Deploy_API_QA.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.Deploy_UI_QA.result, 'Succeeded', 'SucceededWithIssues')
+        )
+      )
+
+    variables:
+      - name: resolvedBuildVersion
+        value: $[ stageDependencies.ResolveBuildVersion.ResolveVersion.outputs['resolve.resolvedBuildVersion'] ]
+    jobs:
+      - job: TagQA
+        displayName: Tag QA Release
+        steps:
+          - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+            inputs:
+              repository: self
+              persistCredentials: true
+          - task: Bash@3
+            displayName: Create QA Git Tag
+            inputs:
+              targetType: inline
+              script: |
+                set -e
+
+
+                VERSION="$(resolvedBuildVersion)"
+
+                if [ -z "$VERSION" ]; then
+                  echo "##vso[task.logissue type=error]resolvedBuildVersion did not resolve - refusing to create an empty tag."
+                  exit 1
+                fi
+
+                TAG="qa-$VERSION"
+
+                git config user.email "azuredevops@local"
+                git config user.name "Azure DevOps Pipeline"
+
+                # Make sure tags already on the server are visible locally,
+                # otherwise the "already exists" check below is meaningless.
+                git fetch origin --tags --quiet || true
+
+                if git rev-parse "$TAG" >/dev/null 2>&1; then
+                  echo "Tag $TAG already exists - skipping."
+                  exit 0
+                fi
+
+                echo "Creating tag $TAG"
+                git tag -a "$TAG" -m "QA release $VERSION"
+                git push origin "$TAG"
+  - stage: Deploy_API_PROD
+    displayName: Deploy API PROD (approval needed)
+    dependsOn:
+      - Build_API
+      - Deploy_API_QA
+    variables:
+      - group: xxxxxx-PROD-VG
+    condition: >
+      or(
+
+
+
+
+
+
+
+        and(
+          ne(variables['Build.Reason'], 'Manual'),
+          in(dependencies.Deploy_API_QA.result, 'Succeeded', 'SucceededWithIssues')
+        ),
+        and(
+          eq(variables['Build.Reason'], 'Manual'),
+          eq(${{ parameters.deployToPROD }}, true),
+          in(dependencies.Build_API.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.Deploy_API_QA.result, 'Succeeded', 'SucceededWithIssues', 'Skipped')
+        )
+      )
+
+    jobs:
+      - deployment: DeployPROD
+        environment:
+          name: PROD
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(apiArtifactName)
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(appServiceName)
+                    package: '$(Pipeline.Workspace)/$(apiArtifactName)/**/*.zip'
+                - task: AzureCLI@2
+                  displayName: 'Update version.json on UI App Service'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      echo '{"version": "$(Build.BuildNumber)"}' > /tmp/version.json
+                      az webapp deploy \
+                        --name $(UIAppServiceName) \
+                        --resource-group $(uiResourceGroupName) \
+                        --src-path /tmp/version.json \
+                        --type static \
+                        --target-path version.json
+                      echo "version.json updated to $(Build.BuildNumber) on $(UIAppServiceName)"
+  - stage: Deploy_UI_PROD
+    displayName: Deploy UI PROD (approval needed)
+    dependsOn:
+      - Build_UI
+      - Build_UI_Rebundle
+      - Deploy_UI_QA
+    condition: >
+      or(
+
+
+
+
+
+
+
+        and(
+          ne(variables['Build.Reason'], 'Manual'),
+          in(dependencies.Deploy_UI_QA.result, 'Succeeded', 'SucceededWithIssues')
+        ),
+        and(
+          eq(variables['Build.Reason'], 'Manual'),
+          eq(${{ parameters.deployToPROD }}, true),
+          not(canceled()),
+          or(
+            in(dependencies.Build_UI.result, 'Succeeded', 'SucceededWithIssues'),
+            in(dependencies.Build_UI_Rebundle.result, 'Succeeded', 'SucceededWithIssues')
+          ),
+          in(dependencies.Deploy_UI_QA.result, 'Succeeded', 'SucceededWithIssues', 'Skipped')
+        )
+      )
+
+    variables:
+      - group: xxxxxx-PROD-VG
+    jobs:
+      - deployment: DeployProd
+        environment:
+          name: PROD
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: 30f35852-3f7e-4c0c-9a88-e127b4f97211@1
+                  inputs:
+                    alias: current
+                    artifact: $(uiArtifactName)
+                - task: Bash@3
+                  displayName: Replace Config Tokens with Environment Values
+                  inputs:
+                    targetType: inline
+                    script: |
+                      set -e
+                      ARTIFACT_DIR="$(Pipeline.Workspace)/$(uiArtifactName)"
+                      for ZIP_FILE in "$ARTIFACT_DIR"/*.zip; do break; done
+                      EXTRACT_DIR="$ARTIFACT_DIR/extracted"
+                      echo "Extracting: $ZIP_FILE"
+                      mkdir -p "$EXTRACT_DIR"
+                      unzip -o "$ZIP_FILE" -d "$EXTRACT_DIR"
+                      cp "$EXTRACT_DIR/config_template.json" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#production#|$(production)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#environment#|$(environmentName)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiBaseUrl#|$(apiBaseUrl)|g" "$EXTRACT_DIR/config.json"
+                      sed -i "s|#apiAuthUrl#|$(apiAuthUrl)|g" "$EXTRACT_DIR/config.json"
+                      echo "{\"version\": \"$(Build.BuildNumber)\"}" > "$EXTRACT_DIR/version.json"
+                      echo "Config injected:"
+                      cat "$EXTRACT_DIR/config.json"
+                      echo "Version injected:"
+                      cat "$EXTRACT_DIR/version.json"
+                      echo "Repackaging..."
+                      cd "$EXTRACT_DIR"
+                      zip -r "$ZIP_FILE" .
+                      echo "Done."
+                - task: AzureWebApp@1
+                  enabled: true
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appName: $(UIAppServiceName)
+                    package: "$(Pipeline.Workspace)/$(uiArtifactName)/**/*.zip"
+  - stage: PROD_ReleaseTag
+    displayName: Create PROD Release Tag
+    dependsOn:
+      - ResolveBuildVersion
+      - Deploy_API_PROD
+      - Deploy_UI_PROD
+    condition: >
+      and(
+
+
+
+
+
+
+
+        not(canceled()),
+        eq('${{ parameters.sourceTag }}', ''),
+        in(dependencies.Deploy_API_PROD.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        in(dependencies.Deploy_UI_PROD.result, 'Succeeded', 'SucceededWithIssues', 'Skipped'),
+        or(
+          in(dependencies.Deploy_API_PROD.result, 'Succeeded', 'SucceededWithIssues'),
+          in(dependencies.Deploy_UI_PROD.result, 'Succeeded', 'SucceededWithIssues')
+        )
+      )
+
+    variables:
+      - name: resolvedBuildVersion
+        value: $[ stageDependencies.ResolveBuildVersion.ResolveVersion.outputs['resolve.resolvedBuildVersion'] ]
+    jobs:
+      - job: TagPROD
+        displayName: Tag PROD Release
+        steps:
+          - task: 6d15af64-176c-496d-b583-fd2ae21d4df4@1
+            inputs:
+              repository: self
+              persistCredentials: true
+          - task: Bash@3
+            displayName: Create PROD Git Tag
+            inputs:
+              targetType: inline
+              script: |-
+                set -e
+
+                VERSION="$(resolvedBuildVersion)"
+
+                if [ -z "$VERSION" ]; then
+                  echo "##vso[task.logissue type=error]resolvedBuildVersion did not resolve - refusing to create an empty tag."
+                  exit 1
+                fi
+
+                TAG="prod-$VERSION"
+
+                git config user.email "azuredevops@local"
+                git config user.name "Azure DevOps Pipeline"
+
+                git fetch origin --tags --quiet || true
+
+                if git rev-parse "$TAG" >/dev/null 2>&1; then
+                  echo "Tag $TAG already exists - skipping."
+                  exit 0
+                fi
+
+                echo "Creating tag $TAG"
+                git tag -a "$TAG" -m "PROD release $VERSION"
+                git push origin "$TAG"
