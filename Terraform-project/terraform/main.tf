@@ -1,10 +1,10 @@
 resource "azurerm_resource_group" "rg" {
-  name     = var.resource_group_name
+  name     = "${var.project_name}-${var.environment}-rg"
   location = var.location
 
   tags = {
     Environment = var.environment
+    Project     = var.project_name
     ManagedBy   = "Terraform"
-    Project     = "Azure-DevOps-Task"
   }
 }

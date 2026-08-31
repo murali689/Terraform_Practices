@@ -1,0 +1,8 @@
+location     = "Central India"
+project_name = "secureapp"
+environment  = "dev"
+
+sql_database_name = "appdb"
+
+sql_admin_login    = "your-entra-admin"
+sql_admin_object_id = "YOUR-ENTRA-OBJECT-ID"

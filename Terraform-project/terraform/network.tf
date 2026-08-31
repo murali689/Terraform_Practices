@@ -1,17 +1,19 @@
 resource "azurerm_virtual_network" "vnet" {
-  name                = "vnet-${var.environment}"
+  name                = "${var.project_name}-vnet"
   location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
+  address_space       = ["10.10.0.0/16"]
 
-  address_space = ["10.0.0.0/16"]
+  tags = {
+    Environment = var.environment
+  }
 }
 
 resource "azurerm_subnet" "app" {
-  name                 = "snet-app"
+  name                 = "app-subnet"
   resource_group_name  = azurerm_resource_group.rg.name
   virtual_network_name = azurerm_virtual_network.vnet.name
-
-  address_prefixes = ["10.0.1.0/24"]
+  address_prefixes     = ["10.10.1.0/24"]
 
   delegation {
     name = "appservice-delegation"
@@ -27,11 +29,10 @@ resource "azurerm_subnet" "app" {
 }
 
 resource "azurerm_subnet" "private_endpoint" {
-  name                 = "snet-private-endpoints"
+  name                 = "private-endpoint-subnet"
   resource_group_name  = azurerm_resource_group.rg.name
   virtual_network_name = azurerm_virtual_network.vnet.name
-
-  address_prefixes = ["10.0.2.0/24"]
+  address_prefixes     = ["10.10.2.0/24"]
 
   private_endpoint_network_policies = "Disabled"
 }
