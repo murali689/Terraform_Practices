@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aks-db-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aks-db-app
+  template:
+    metadata:
+      labels:
+        app: aks-db-app
+    spec:
+      containers:
+        - name: aks-db-app
+          image: muraliaksacr2026.azurecr.io/aks-db-app:v1
+          ports:
+            - containerPort: 5000
+          env:
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: DB_HOST
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: DB_NAME
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: DB_PASSWORD
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aks-db-app-service
+spec:
+  type: LoadBalancer
+  selector:
+    app: aks-db-app
+  ports:
+    - port: 80
+      targetPort: 5000
